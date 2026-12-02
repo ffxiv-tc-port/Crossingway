@@ -515,12 +515,13 @@ internal class Settings : IDisposable
 
 		ImGui.NextColumn();
 
-		if (overlayConfig.ClickThrough || overlayConfig.Fullscreen) { ImGui.PushStyleVar(ImGuiStyleVar.Alpha, 0.5f); }
+		bool lockedImplicit = overlayConfig.ClickThrough || overlayConfig.Fullscreen;
+		if (lockedImplicit) { ImGui.PushStyleVar(ImGuiStyleVar.Alpha, 0.5f); }
 
 		bool true_ = true;
-		bool implicit_ = overlayConfig.ClickThrough || overlayConfig.Fullscreen;
+		bool implicit_ = lockedImplicit;
 		dirty |= ImGui.Checkbox("Locked".Loc() + "###Locked", ref implicit_ ? ref true_ : ref overlayConfig.Locked);
-		if (overlayConfig.ClickThrough) { ImGui.PopStyleVar(); }
+		if (lockedImplicit) { ImGui.PopStyleVar(); }
 
 		if (ImGui.IsItemHovered()) { ImGui.SetTooltip("Prevent the overlay from being resized or moved. This is implicitly set by Click Through and Fullscreen.".Loc()); }
 
@@ -531,10 +532,11 @@ internal class Settings : IDisposable
 
 		ImGui.NextColumn();
 
-		if (overlayConfig.ClickThrough) { ImGui.PushStyleVar(ImGuiStyleVar.Alpha, 0.5f); }
+		bool typeThroughImplicit = overlayConfig.ClickThrough;
+		if (typeThroughImplicit) { ImGui.PushStyleVar(ImGuiStyleVar.Alpha, 0.5f); }
 
-		dirty |= ImGui.Checkbox("Type Through".Loc() + "###Type Through", ref overlayConfig.ClickThrough ? ref true_ : ref overlayConfig.TypeThrough);
-		if (overlayConfig.ClickThrough || overlayConfig.Fullscreen) { ImGui.PopStyleVar(); }
+		dirty |= ImGui.Checkbox("Type Through".Loc() + "###Type Through", ref typeThroughImplicit ? ref true_ : ref overlayConfig.TypeThrough);
+		if (typeThroughImplicit) { ImGui.PopStyleVar(); }
 
 		if (ImGui.IsItemHovered()) { ImGui.SetTooltip("Prevent the overlay from intercepting any keyboard events. Implicitly set by Click Through.".Loc()); }
 
