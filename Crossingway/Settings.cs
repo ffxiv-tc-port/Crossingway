@@ -1,5 +1,6 @@
 ﻿using Dalamud.Interface;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility.Raii;
 using System.Numerics;
 using System.Text.RegularExpressions;
 
@@ -25,6 +26,12 @@ internal class Settings : IDisposable
 #endif
 
 	private InlayConfiguration? _selectedOverlay;
+
+	// Memory only. Auto-select runs on the opening frame alone, so a manual "General" click
+	// sticks for this open, and deleting one of two overlays never jumps onto the survivor.
+	private bool _wasOpen;
+	private const long DeleteHintMs = 2000;
+	private long _deleteHintUntil; // Environment.TickCount64 deadline; 0 = no hint.
 
 	// Saving happens only on the framework thread (Render, chat commands, Dispose), the same thread
 	// that mutates Config.Inlays, so serialization never races a list edit. No thread-pool timer:
@@ -260,7 +267,18 @@ internal class Settings : IDisposable
 	{
 		SaveIfDue();
 
-		if (!_open) { return; }
+		if (!_open)
+		{
+			_wasOpen = false;
+			return;
+		}
+
+		if (!_wasOpen)
+		{
+			_wasOpen = true;
+			_deleteHintUntil = 0;
+			if (_selectedOverlay == null && Config.Inlays.Count == 1) { _selectedOverlay = Config.Inlays[0]; }
+		}
 
 		// Primary window container
 		ImGui.SetNextWindowSizeConstraints(new Vector2(400, 300), new Vector2(9001, 9001));
@@ -300,7 +318,8 @@ internal class Settings : IDisposable
 		ImGui.BeginGroup();
 		ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(0, 0));
 
-		int selectorWidth = 100;
+		// 16 = Dalamud's stock font size; GetFontSize() already includes GlobalScale.
+		float selectorWidth = 100f * ImGui.GetFontSize() / 16f;
 		ImGui.BeginChild("panes", new Vector2(selectorWidth, -ImGui.GetFrameHeightWithSpacing()), true);
 
 		// General settings
@@ -328,31 +347,49 @@ internal class Settings : IDisposable
 		ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 0);
 		ImGui.PushFont(UiBuilder.IconFont);
 
-		int buttonWidth = selectorWidth / 2;
+		float buttonWidth = selectorWidth / 2;
 		if (ImGui.Button(FontAwesomeIcon.Plus.ToIconString(), new Vector2(buttonWidth, 0)))
 		{
 			_selectedOverlay = AddNewOverlay();
 		}
 
 		ImGui.SameLine();
-		if (_selectedOverlay != null)
+		bool trashDisabled = _selectedOverlay == null;
+		bool trashHovered;
+		using (ImRaii.Disabled(trashDisabled))
 		{
-			if (ImGui.Button(FontAwesomeIcon.Trash.ToIconString(), new Vector2(buttonWidth, 0)))
+			if (ImGui.Button(FontAwesomeIcon.Trash.ToIconString(), new Vector2(buttonWidth, 0)) && _selectedOverlay != null)
 			{
-				InlayConfiguration? toRemove = _selectedOverlay;
-				_selectedOverlay = null;
-				RemoveOverlay(toRemove);
+				if (ImGui.GetIO().KeyCtrl)
+				{
+					InlayConfiguration? toRemove = _selectedOverlay;
+					_selectedOverlay = null;
+					_deleteHintUntil = 0;
+					RemoveOverlay(toRemove);
+				}
+				else
+				{
+					_deleteHintUntil = Environment.TickCount64 + DeleteHintMs;
+				}
 			}
-		}
-		else
-		{
-			ImGui.PushStyleVar(ImGuiStyleVar.Alpha, 0.5f);
-			ImGui.Button(FontAwesomeIcon.Trash.ToIconString(), new Vector2(buttonWidth, 0));
-			ImGui.PopStyleVar();
+
+			trashHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
 		}
 
 		ImGui.PopFont();
 		ImGui.PopStyleVar(2);
+
+		// Drawn after PopFont: inside the icon font the CJK text would not render.
+		bool showHint = _deleteHintUntil != 0 && Environment.TickCount64 < _deleteHintUntil;
+		if (!showHint) { _deleteHintUntil = 0; }
+		if (showHint || trashHovered)
+		{
+			ImGui.BeginTooltip();
+			if (showHint) { ImGui.TextColored(new Vector4(1f, 0.75f, 0.3f, 1f), "Not deleted: Ctrl was not held.".Loc()); }
+			if (trashDisabled) { ImGui.TextUnformatted("Select an overlay on the left first.".Loc()); }
+			ImGui.TextUnformatted("Hold Ctrl and click to delete (its URL is deleted too; this cannot be undone).".Loc());
+			ImGui.EndTooltip();
+		}
 
 		ImGui.EndGroup();
 	}
@@ -363,7 +400,7 @@ internal class Settings : IDisposable
 
 		ImGui.Text("Select an overlay on the left to edit its settings.".Loc());
 
-		if (ImGui.CollapsingHeader("Command Help".Loc() + "###Command Help", ImGuiTreeNodeFlags.DefaultOpen))
+		if (ImGui.CollapsingHeader("Command Help".Loc() + "###Command Help"))
 		{
 			// TODO: If this ever gets more than a few options, should probably colocate help with the defintion. Attributes?
 			// The command tokens themselves (/cw config, url/disabled/muted/..., on/off/toggle)
@@ -557,12 +594,18 @@ internal class Settings : IDisposable
 
 		ImGui.NextColumn();
 
-		if (!overlayConfig.HideOutOfCombat) { ImGui.PushStyleVar(ImGuiStyleVar.Alpha, 0.5f); }
+		bool hideDelayDisabled = !overlayConfig.HideOutOfCombat;
+		using (ImRaii.Disabled(hideDelayDisabled))
+		{
+			dirty |= ImGui.InputInt("Hide Delay".Loc() + "###Hide Delay", ref overlayConfig.HideDelay);
+		}
 
-		dirty |= ImGui.InputInt("Hide Delay".Loc() + "###Hide Delay", ref overlayConfig.HideDelay);
-		if (ImGui.IsItemHovered()) { ImGui.SetTooltip("Delay to hide overlay when out-of-combat in seconds.".Loc()); }
-
-		if (!overlayConfig.HideOutOfCombat) { ImGui.PopStyleVar(); }
+		if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+		{
+			string tip = "Delay to hide overlay when out-of-combat in seconds.".Loc();
+			if (hideDelayDisabled) { tip += "\n" + "Only used when \"Hide out of combat\" is checked.".Loc(); }
+			ImGui.SetTooltip(tip);
+		}
 
 		ImGui.Columns(1);
 
