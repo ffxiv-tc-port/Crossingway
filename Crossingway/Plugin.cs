@@ -14,6 +14,8 @@ namespace Crossingway;
 public class Plugin : IDalamudPlugin
 {
 	private const string _command = "/cw";
+	// 同時存在的網頁彈出視窗上限；超過的 window.open 直接丟掉。
+	private const int MaxPopups = 4;
 
 	private readonly DependencyManager _dependencyManager;
 	private readonly Dictionary<Guid, Overlay> _overlays = new();
@@ -188,6 +190,20 @@ public class Plugin : IDalamudPlugin
 			{
 				if (_disposed)
 					return;
+
+				// 只開 http／https，同時存在的彈出視窗有上限（渲染端另外只放行使用者點擊開的）。
+				if (!Uri.TryCreate(msg.Url, UriKind.Absolute, out Uri? popupUri)
+				    || (popupUri.Scheme != Uri.UriSchemeHttp && popupUri.Scheme != Uri.UriSchemeHttps))
+				{
+					Services.PluginLog.Information("Popup ignored: only http/https addresses can open a window.");
+					return;
+				}
+
+				if (_overlays.Values.Count(o => o.IsPopup) >= MaxPopups)
+				{
+					Services.PluginLog.Information($"Popup ignored: {MaxPopups} popup windows are already open.");
+					return;
+				}
 
 				Guid parentGuid = new(msg.ParentGuid.Span);
 				// Find parent overlay to inherit cache name (so localStorage/cookies are shared)

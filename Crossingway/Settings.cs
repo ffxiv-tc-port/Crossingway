@@ -292,6 +292,14 @@ internal class Settings : IDisposable
 		}
 	}
 
+	// 遊戲以系統管理員執行時渲染行程不降權（CefHandler 的 do-not-de-elevate）。
+	private static readonly bool IsElevated = Environment.IsPrivilegedProcess;
+
+	private static bool IsRemoteUrl(string url)
+		=> Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+		   && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+		   && !uri.IsLoopback;
+
 	private string GetOverlayCommandName(InlayConfiguration overlayConfig)
 	{
 		return Regex.Replace(overlayConfig.Name, @"\s+", "").ToLower();
@@ -480,6 +488,10 @@ internal class Settings : IDisposable
 		// "URL" left untranslated on purpose: it is the raw address the user types in.
 		dirty |= ImGui.InputText("URL", ref overlayConfig.Url, 1000);
 		if (ImGui.IsItemDeactivatedAfterEdit()) { NavigateOverlay(overlayConfig); }
+		if (IsElevated && IsRemoteUrl(overlayConfig.Url))
+		{
+			ImGui.TextDisabled("The game is running as administrator, so this web page runs with administrator rights too. Only open sites you trust.".Loc());
+		}
 
 		if (ImGui.InputFloat("Zoom".Loc() + "###Zoom", ref overlayConfig.Zoom, 1f, 10f, "%.0f%%"))
 		{

@@ -39,6 +39,7 @@ internal class Overlay : IDisposable
 
 	public event EventHandler? PopupClosed;
 	public string ConfigName => _overlayConfig.Name;
+	public bool IsPopup => _isPopup;
 
 	public Overlay(RenderProcess renderProcess, InlayConfiguration overlayConfig, string pluginDir, bool isPopup = false, int popupWidth = 0, int popupHeight = 0)
 	{
@@ -158,8 +159,9 @@ internal class Overlay : IDisposable
 		if (_isPopup)
 		{
 			// Set initial size only on the first frame (before _size is known)
+			// 網頁給的尺寸夾到遊戲畫面大小以內（太大的材質渲染端建不起來）。
 			if (_size == Vector2.Zero)
-				ImGui.SetNextWindowSize(_popupInitialSize, ImGuiCond.Always);
+				ImGui.SetNextWindowSize(Vector2.Min(_popupInitialSize, ImGui.GetMainViewport().Size), ImGuiCond.Always);
 
 			bool open = true;
 			ImGui.Begin($"{_overlayConfig.Name}###{_overlayConfig.Guid}", ref open,
