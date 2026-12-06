@@ -108,7 +108,7 @@ public class DependencyManager : IDisposable
 		IEnumerable<Task> installTasks = _missingDependencies.Select(InstallDependency);
 		Task.WhenAll(installTasks).ContinueWith(task =>
 		{
-			bool failed = _installProgress.Any(pair => pair.Value == _depFailed);
+			bool failed = task.IsFaulted || _installProgress.Any(pair => pair.Value == _depFailed);
 			_viewMode = failed ? ViewMode.Failed : ViewMode.Complete;
 			Services.PluginLog.Info($"Dependency install {_viewMode}.");
 
@@ -117,7 +117,21 @@ public class DependencyManager : IDisposable
 		});
 	}
 
+	/// <summary>任何一步失敗都標成失敗並記一行 Warning（只寫例外型別：訊息會帶本機路徑），不往外擲。</summary>
 	private async Task InstallDependency(Dependency dependency)
+	{
+		try
+		{
+			await DownloadAndExtract(dependency);
+		}
+		catch (Exception ex)
+		{
+			Services.PluginLog.Warning($"Installing {dependency.Directory} {dependency.Version} failed ({ex.GetType().Name}).");
+			_installProgress.AddOrUpdate(dependency.Directory, _depFailed, (key, oldValue) => _depFailed);
+		}
+	}
+
+	private async Task DownloadAndExtract(Dependency dependency)
 	{
 		Services.PluginLog.Info($"Downloading {dependency.Directory} {dependency.Version}");
 
@@ -175,14 +189,15 @@ public class DependencyManager : IDisposable
 			return;
 		}
 
-		_installProgress.AddOrUpdate(dependency.Directory, _depComplete, (key, oldValue) => _depComplete);
-
 		// Extract to the destination dir
 		string destinationDir = GetDependencyPath(dependency);
 		try { Directory.Delete(destinationDir, true); }
 		catch { }
 
 		ZipFile.ExtractToDirectory(filePath, destinationDir);
+
+		// 解壓完才算完成（解壓失敗由呼叫端標成失敗）。
+		_installProgress.AddOrUpdate(dependency.Directory, _depComplete, (key, oldValue) => _depComplete);
 
 		// Clear out the downloaded file now we're done with it
 		File.Delete(filePath);
@@ -228,23 +243,29 @@ public class DependencyManager : IDisposable
 		);
 		//ImGui.SetWindowFocus();
 
-		switch (_viewMode)
+		// 「關閉」會一路呼叫到插件的初始化，那裡擲例外時也要把這個視窗 End 掉。
+		try
 		{
-			case ViewMode.Confirm:
-				RenderConfirm();
-				break;
-			case ViewMode.Installing:
-				RenderInstalling();
-				break;
-			case ViewMode.Complete:
-				RenderComplete();
-				break;
-			case ViewMode.Failed:
-				RenderFailed();
-				break;
+			switch (_viewMode)
+			{
+				case ViewMode.Confirm:
+					RenderConfirm();
+					break;
+				case ViewMode.Installing:
+					RenderInstalling();
+					break;
+				case ViewMode.Complete:
+					RenderComplete();
+					break;
+				case ViewMode.Failed:
+					RenderFailed();
+					break;
+			}
 		}
-
-		ImGui.End();
+		finally
+		{
+			ImGui.End();
+		}
 	}
 
 	private void RenderConfirm()

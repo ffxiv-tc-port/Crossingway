@@ -18,6 +18,14 @@ internal class Overlay : IDisposable
 	private bool _mouseInWindow;
 
 	private bool _resizing;
+	private long _resizeSentAt;
+	// 送出 NewOverlay／ResizeOverlay 後這麼久沒收到材質，就當請求遺失，重建這個疊加層。
+	private const long ResizeTimeoutMs = 3000;
+	private const int MaxResizeTimeouts = 3;
+	private int _resizeTimeouts;
+	// 渲染行程重啟（崩潰、重新就緒）時由別的執行緒立起；繪製執行緒下一幀才歸零大小狀態並重送。
+	private volatile bool _resetPending;
+	private readonly EventHandler _onCrashed;
 	private Vector2 _size;
 	private bool _hasRenderError = false;
 	private SharedTextureHandler? _textureHandler;
@@ -35,12 +43,8 @@ internal class Overlay : IDisposable
 	public Overlay(RenderProcess renderProcess, InlayConfiguration overlayConfig, string pluginDir, bool isPopup = false, int popupWidth = 0, int popupHeight = 0)
 	{
 		_renderProcess = renderProcess;
-		// TODO: handle that the correct way
-		_renderProcess.Crashed += (_, _) =>
-		{
-			_size = Vector2.Zero;
-			_hasRenderError = true;
-		};
+		_onCrashed = (_, _) => _resetPending = true;
+		_renderProcess.Crashed += _onCrashed;
 
 		_overlayConfig = overlayConfig;
 		_texErrorIcon = Services.TextureProvider.GetFromFile(Path.Combine(pluginDir, "dead.png"));
@@ -55,8 +59,17 @@ internal class Overlay : IDisposable
 
 	public void Dispose()
 	{
+		_renderProcess.Crashed -= _onCrashed;
 		_textureHandler?.Dispose();
+		_textureHandler = null;
 		_ = _renderProcess.Rpc?.RemoveOverlay(RenderGuid);
+	}
+
+	/// <summary>渲染行程剛就緒：還沒拿到材質的疊加層下一幀重送 NewOverlay。任何執行緒都可呼叫。</summary>
+	public void RequestResendIfPending()
+	{
+		if (_resizing || _hasRenderError)
+			_resetPending = true;
 	}
 
 	public void Navigate(string newUrl)
@@ -124,10 +137,21 @@ internal class Overlay : IDisposable
 
 	public void Render()
 	{
+		if (_resetPending)
+		{
+			_resetPending = false;
+			_size = Vector2.Zero;
+			_resizing = false;
+			_resizeTimeouts = 0;
+			_hasRenderError = true;
+		}
+
 		if (_overlayConfig.Hidden || _overlayConfig.Disabled || HiddenByCombatFlags() ||
 		    (_overlayConfig.HideInPvP && Services.ClientState.IsPvP))
 		{
 			_mouseInWindow = false;
+			// 看不見的疊加層不能繼續攔鍵盤（焦點只在畫的時候才會被點掉）。
+			_windowFocused = false;
 			return;
 		}
 
@@ -173,6 +197,19 @@ internal class Overlay : IDisposable
 			}
 		}
 
+		// Begin 之後一律 End：中途擲例外也不能把視窗留在 ImGui 堆疊上（直接掛 UiBuilder.Draw，沒人回收）。
+		try
+		{
+			RenderContents();
+		}
+		finally
+		{
+			ImGui.End();
+		}
+	}
+
+	private void RenderContents()
+	{
 		HandleWindowSize();
 
 		// TODO: Crossingway.Renderer can take some time to spin up properly, should add a loading state.
@@ -181,8 +218,14 @@ internal class Overlay : IDisposable
 			HandleMouseEvent();
 
 			ImGui.PushStyleVar(ImGuiStyleVar.Alpha, _overlayConfig.Opacity / 100f);
-			_textureHandler.Render();
-			ImGui.PopStyleVar();
+			try
+			{
+				_textureHandler.Render();
+			}
+			finally
+			{
+				ImGui.PopStyleVar();
+			}
 		}
 		else
 		{
@@ -208,8 +251,6 @@ internal class Overlay : IDisposable
 				ImGui.PopStyleColor();
 			}
 		}
-
-		ImGui.End();
 	}
 
 	private ImGuiWindowFlags GetWindowFlags()
@@ -247,34 +288,29 @@ internal class Overlay : IDisposable
 		return flags;
 	}
 
-	public void SetTexture(IntPtr handle)
-	{
-		_resizing = false;
-		_hasRenderError = false;
-
-		SharedTextureHandler? oldTextureHandler = _textureHandler;
-		try
-		{
-			_textureHandler = new SharedTextureHandler(handle);
-		}
-		catch (Exception e) { _textureRenderException = e; }
-
-		if (oldTextureHandler != null) { oldTextureHandler.Dispose(); }
-	}
+	public void SetTexture(IntPtr handle) => ReplaceTexture(() => new SharedTextureHandler(handle));
 
 	public void SetSharedMemoryTexture(string sharedMemName, int width, int height)
+		=> ReplaceTexture(() => new SharedTextureHandler(sharedMemName, width, height));
+
+	/// <summary>先建新的，再換欄位、釋放舊的；建失敗就清成 null 並顯示錯誤，絕不留著已釋放的舊材質。</summary>
+	private void ReplaceTexture(Func<SharedTextureHandler> create)
 	{
 		_resizing = false;
-		_hasRenderError = false;
 
-		SharedTextureHandler? oldTextureHandler = _textureHandler;
+		SharedTextureHandler? created = null;
 		try
 		{
-			_textureHandler = new SharedTextureHandler(sharedMemName, width, height);
+			created = create();
+			_textureRenderException = null;
 		}
 		catch (Exception e) { _textureRenderException = e; }
 
-		if (oldTextureHandler != null) { oldTextureHandler.Dispose(); }
+		SharedTextureHandler? oldTextureHandler = _textureHandler;
+		_textureHandler = created;
+		_hasRenderError = created == null;
+		_resizeTimeouts = 0;
+		oldTextureHandler?.Dispose();
 	}
 
 	private void HandleMouseEvent()
@@ -354,6 +390,16 @@ internal class Overlay : IDisposable
 	private void HandleWindowSize()
 	{
 		Vector2 currentSize = ImGui.GetWindowContentRegionMax() - ImGui.GetWindowContentRegionMin();
+		if (_resizing && _resizeTimeouts < MaxResizeTimeouts && Environment.TickCount64 - _resizeSentAt > ResizeTimeoutMs
+		    && _renderProcess.Rpc is not null)
+		{
+			// 渲染行程沒回材質（請求遺失、行程中途重啟、它那邊建材質失敗）：重建這個疊加層，連續幾次都沒回就放棄（留錯誤圖）。
+			_resizeTimeouts++;
+			Services.PluginLog.Information($"Overlay {_overlayConfig.Name}: no texture {ResizeTimeoutMs} ms after a size request; recreating it ({_resizeTimeouts}/{MaxResizeTimeouts}).");
+			_resizing = false;
+			_size = Vector2.Zero;
+		}
+
 		if (currentSize == _size || _resizing) { return; }
 
 		if (_size == Vector2.Zero)
@@ -377,6 +423,7 @@ internal class Overlay : IDisposable
 		}
 
 		_resizing = true;
+		_resizeSentAt = Environment.TickCount64;
 		_size = currentSize;
 	}
 

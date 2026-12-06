@@ -122,14 +122,18 @@ internal class Settings : IDisposable
 			case "clickthrough":
 				CommandSettingBoolean(args[2], ref targetConfig.ClickThrough);
 				break;
+			// 這三個除了改值還要通知疊加層（與設定頁勾選同一組動作），值沒變就不通知。
 			case "muted":
-				CommandSettingBoolean(args[2], ref targetConfig.Muted);
+				if (CommandSettingBoolean(args[2], ref targetConfig.Muted))
+					UpdateMuteOverlay(targetConfig);
 				break;
 			case "disabled":
-				CommandSettingBoolean(args[2], ref targetConfig.Disabled);
+				if (CommandSettingBoolean(args[2], ref targetConfig.Disabled))
+					ApplyDisabled(targetConfig);
 				break;
 			case "act":
-				CommandSettingBoolean(args[2], ref targetConfig.ActOptimizations);
+				if (CommandSettingBoolean(args[2], ref targetConfig.ActOptimizations))
+					ApplyActOptimizations(targetConfig);
 				break;
 			case "reload":
 				ReloadOverlay(targetConfig);
@@ -149,8 +153,10 @@ internal class Settings : IDisposable
 		target = value;
 	}
 
-	private void CommandSettingBoolean(string value, ref bool target)
+	/// <summary>回傳值有沒有變（無效值印錯誤、不改值、回 false）。</summary>
+	private bool CommandSettingBoolean(string value, ref bool target)
 	{
+		bool before = target;
 		switch (value)
 		{
 			case "on":
@@ -166,6 +172,34 @@ internal class Settings : IDisposable
 				Services.Chat.PrintError(
 					"Unknown boolean value '??. Valid values are: on,off,toggle.".Loc(value));
 				break;
+		}
+
+		return target != before;
+	}
+
+	private void ApplyDisabled(InlayConfiguration overlayConfig)
+	{
+		if (overlayConfig.Disabled)
+			OverlayRemoved?.Invoke(this, overlayConfig);
+		else
+			OverlayAdded?.Invoke(this, overlayConfig);
+	}
+
+	private void ApplyActOptimizations(InlayConfiguration overlayConfig)
+	{
+		if (overlayConfig.Disabled)
+			return;
+
+		if (overlayConfig.ActOptimizations)
+		{
+			if (!_actAvailable)
+				OverlayRemoved?.Invoke(this, overlayConfig);
+			else
+				OverlayAdded?.Invoke(this, overlayConfig);
+		}
+		else
+		{
+			OverlayAdded?.Invoke(this, overlayConfig);
 		}
 	}
 
@@ -505,10 +539,7 @@ internal class Settings : IDisposable
 
 		if (ImGui.Checkbox("Disabled".Loc() + "###Disabled", ref overlayConfig.Disabled))
 		{
-			if (overlayConfig.Disabled)
-				OverlayRemoved?.Invoke(this, overlayConfig);
-			else
-				OverlayAdded?.Invoke(this, overlayConfig);
+			ApplyDisabled(overlayConfig);
 			dirty = true;
 		}
 
@@ -530,21 +561,7 @@ internal class Settings : IDisposable
 
 		if (ImGui.Checkbox("ACT/IINACT optimizations".Loc() + "###ACT/IINACT optimizations", ref overlayConfig.ActOptimizations))
 		{
-			if (!overlayConfig.Disabled)
-			{
-				if (overlayConfig.ActOptimizations)
-				{
-					if (!_actAvailable)
-						OverlayRemoved?.Invoke(this, overlayConfig);
-					else
-						OverlayAdded?.Invoke(this, overlayConfig);
-				}
-				else
-				{
-					OverlayAdded?.Invoke(this, overlayConfig);
-				}
-			}
-
+			ApplyActOptimizations(overlayConfig);
 			dirty = true;
 		}
 

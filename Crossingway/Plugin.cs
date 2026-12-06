@@ -58,6 +58,7 @@ public class Plugin : IDalamudPlugin
 	public void Dispose()
 	{
 		_disposed = true;
+		Services.PluginInterface.UiBuilder.Draw -= Render;
 
 		foreach (Overlay overlay in _overlays.Values) { overlay.Dispose(); }
 
@@ -76,6 +77,28 @@ public class Plugin : IDalamudPlugin
 	}
 
 	private void DependenciesReady()
+	{
+		// 先讀設定：設定檔壞（反序列化擲例外）時還沒啟動任何行程或掛勾，載入失敗不留殘骸。
+		// 物件先建好、渲染行程啟動之後才指派給 _settings（原本的順序理由：避免疊加層拿到 null 的渲染行程）。
+		Settings settings = new();
+		try
+		{
+			StartRendering(settings);
+		}
+		catch
+		{
+			// 之後的步驟擲例外：收掉已啟動的渲染行程與訂閱再往外擲（建構子路徑＝載入失敗、不會有 Dispose）。
+			WndProcHandler.WndProcMessage -= OnWndProc;
+			_settings = null;
+			_renderProcess?.Dispose();
+			_renderProcess = null;
+			Services.CommandManager.RemoveHandler(_command);
+			DxHandler.Shutdown();
+			throw;
+		}
+	}
+
+	private void StartRendering(Settings settings)
 	{
 		// Spin up DX handling from the plugin interface
 		DxHandler.Initialise(Services.PluginInterface);
@@ -101,6 +124,12 @@ public class Plugin : IDalamudPlugin
 
 			Services.Framework.RunOnFrameworkThread(() =>
 			{
+				if (_disposed)
+					return;
+
+				// 新行程不認得既有疊加層：還在等材質的那些重送 NewOverlay（崩潰當下送出的那一發可能被丟掉）。
+				foreach (Overlay overlay in _overlays.Values) { overlay.RequestResendIfPending(); }
+
 				if (_settings is not null)
 				{
 					_settings.HydrateOverlays();
@@ -114,6 +143,9 @@ public class Plugin : IDalamudPlugin
 
 			Services.Framework.RunOnFrameworkThread(() =>
 			{
+				if (_disposed)
+					return;
+
 				Guid guid = new(msg.Guid.Span);
 				Overlay? overlay = _overlays.Values.FirstOrDefault(overlay => overlay.RenderGuid == guid);
 				overlay?.SetCursor(msg.Cursor);
@@ -126,6 +158,9 @@ public class Plugin : IDalamudPlugin
 
 			Services.Framework.RunOnFrameworkThread(() =>
 			{
+				if (_disposed)
+					return;
+
 				Guid guid = new(msg.Guid.Span);
 				if (_overlays.TryGetValue(guid, out Overlay? overlay))
 				{
@@ -151,6 +186,9 @@ public class Plugin : IDalamudPlugin
 
 			Services.Framework.RunOnFrameworkThread(() =>
 			{
+				if (_disposed)
+					return;
+
 				Guid parentGuid = new(msg.ParentGuid.Span);
 				// Find parent overlay to inherit cache name (so localStorage/cookies are shared)
 				Overlay? parent = _overlays.Values.FirstOrDefault(o => o.RenderGuid == parentGuid);
@@ -177,6 +215,8 @@ public class Plugin : IDalamudPlugin
 
 					Services.Framework.RunOnFrameworkThread(() =>
 					{
+						if (_disposed)
+							return;
 						if (_overlays.Remove(popupConfig.Guid, out var removed))
 							removed.Dispose();
 					});
@@ -188,7 +228,7 @@ public class Plugin : IDalamudPlugin
 		_renderProcess.Start();
 
 		// Prep settings
-		_settings = new Settings();
+		_settings = settings;
 		if (_settings is not null)
 		{
 			_settings.OverlayAdded += OnOverlayAdded;
@@ -269,8 +309,12 @@ public class Plugin : IDalamudPlugin
 			return;
 		}
 
+		// 已經有了就不再建（重新就緒、ACT 勾選框都會對既有的疊加層再發一次）：先 new 再 TryAdd 會留下掛著事件的孤兒。
+		if (_overlays.ContainsKey(overlayConfig.Guid))
+			return;
+
 		Overlay overlay = new(_renderProcess, overlayConfig, _pluginDir);
-		_overlays.TryAdd(overlayConfig.Guid, overlay);
+		_overlays.Add(overlayConfig.Guid, overlay);
 	}
 
 	private void OnOverlayNavigated(object? sender, InlayConfiguration config)
@@ -307,23 +351,31 @@ public class Plugin : IDalamudPlugin
 
 	private void OnUserCssChanged(object? sender, InlayConfiguration config)
 	{
-		Overlay overlay = _overlays[config.Guid];
-		overlay.InjectUserCss(config.CustomCss);
+		// 停用中（或 ACT 沒在跑）的疊加層不在清單裡：設定值已存，建立時會帶入。
+		if (_overlays.TryGetValue(config.Guid, out var overlay))
+			overlay.InjectUserCss(config.CustomCss);
 	}
 
 	private void Render()
 	{
+		if (_disposed)
+			return;
+
 		_dependencyManager.Render();
 		_settings?.Render();
 
 		ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(0, 0));
+		try
+		{
+			_renderProcess?.EnsureRenderProcessIsAlive();
+			_actHandler.Check();
 
-		_renderProcess?.EnsureRenderProcessIsAlive();
-		_actHandler.Check();
-
-		foreach (Overlay overlay in _overlays.Values) { overlay.Render(); }
-
-		ImGui.PopStyleVar();
+			foreach (Overlay overlay in _overlays.Values) { overlay.Render(); }
+		}
+		finally
+		{
+			ImGui.PopStyleVar();
+		}
 	}
 
 	private void HandleCommand(string command, string rawArgs)
