@@ -654,13 +654,12 @@ internal class Settings : IDisposable
 			}
 
 			if (ImGui.IsItemDeactivatedAfterEdit()) { UpdateUserCss(overlayConfig); }
+
+			if (ImGui.Button("Open Dev Tools".Loc() + "###Open Dev Tools")) { DebugOverlay(overlayConfig); }
 		}
 
 		ImGui.NewLine();
 		if (ImGui.Button("Reload".Loc() + "###Reload")) { ReloadOverlay(overlayConfig); }
-
-		ImGui.SameLine();
-		if (ImGui.Button("Open Dev Tools".Loc() + "###Open Dev Tools")) { DebugOverlay(overlayConfig); }
 
 		ImGui.PopID();
 
