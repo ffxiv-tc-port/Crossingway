@@ -1,6 +1,6 @@
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures;
-using ImGuiNET;
+using Dalamud.Bindings.ImGui;
 using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Net;
@@ -108,7 +108,7 @@ public class DependencyManager : IDisposable
 		IEnumerable<Task> installTasks = _missingDependencies.Select(InstallDependency);
 		Task.WhenAll(installTasks).ContinueWith(task =>
 		{
-			bool failed = _installProgress.Any(pair => pair.Value == _depFailed);
+			bool failed = task.IsFaulted || _installProgress.Any(pair => pair.Value == _depFailed);
 			_viewMode = failed ? ViewMode.Failed : ViewMode.Complete;
 			Services.PluginLog.Info($"Dependency install {_viewMode}.");
 
@@ -117,7 +117,21 @@ public class DependencyManager : IDisposable
 		});
 	}
 
+	/// <summary>任何一步失敗都標成失敗並記一行 Warning（只寫例外型別：訊息會帶本機路徑），不往外擲。</summary>
 	private async Task InstallDependency(Dependency dependency)
+	{
+		try
+		{
+			await DownloadAndExtract(dependency);
+		}
+		catch (Exception ex)
+		{
+			Services.PluginLog.Warning($"Installing {dependency.Directory} {dependency.Version} failed ({ex.GetType().Name}).");
+			_installProgress.AddOrUpdate(dependency.Directory, _depFailed, (key, oldValue) => _depFailed);
+		}
+	}
+
+	private async Task DownloadAndExtract(Dependency dependency)
 	{
 		Services.PluginLog.Info($"Downloading {dependency.Directory} {dependency.Version}");
 
@@ -175,14 +189,15 @@ public class DependencyManager : IDisposable
 			return;
 		}
 
-		_installProgress.AddOrUpdate(dependency.Directory, _depComplete, (key, oldValue) => _depComplete);
-
 		// Extract to the destination dir
 		string destinationDir = GetDependencyPath(dependency);
 		try { Directory.Delete(destinationDir, true); }
 		catch { }
 
 		ZipFile.ExtractToDirectory(filePath, destinationDir);
+
+		// 解壓完才算完成（解壓失敗由呼叫端標成失敗）。
+		_installProgress.AddOrUpdate(dependency.Directory, _depComplete, (key, oldValue) => _depComplete);
 
 		// Clear out the downloaded file now we're done with it
 		File.Delete(filePath);
@@ -210,40 +225,47 @@ public class DependencyManager : IDisposable
 
 		ImGui.SetNextWindowSize(new Vector2(1300, 350), ImGuiCond.Always);
 		ImGuiWindowFlags windowFlags = ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoResize;
-		ImGui.Begin("Crossingway dependencies", windowFlags);
+		ImGui.Begin("Crossingway dependencies".Loc() + "###Crossingway dependencies", windowFlags);
 		if (_texIcon is not null)
-			ImGui.Image(_texIcon.GetWrapOrEmpty().ImGuiHandle, new Vector2(256, 256));
+			ImGui.Image(_texIcon.GetWrapOrEmpty().Handle, new Vector2(256, 256));
 
 		ImGui.SameLine();
 
 		string version = _missingDependencies?.First()?.Version ?? "???";
 		string checksum = _missingDependencies?.First()?.Checksum ?? "???";
-		ImGui.Text("Crossingway requires additional dependencies to function.\n" +
-		           "These are not shipped with the plugin due to their size.\n\n" +
-		           "The files are hosted on GitHub and are verified with SHA256 checksums:\n" +
+		// The URL and the CefSharp/SHA256 labels stay verbatim - only the prose is localized.
+		ImGui.Text(("Crossingway requires additional dependencies to function.\n" +
+		            "These are not shipped with the plugin due to their size.\n\n" +
+		            "The files are hosted on GitHub and are verified with SHA256 checksums:\n").Loc() +
 		           "https://github.com/Styr1x/Browsingway/releases/tag/cef-binaries\n\n" +
 		           "CefSharp: " + version + "\n" +
 		           "SHA256: " + checksum
 		);
 		//ImGui.SetWindowFocus();
 
-		switch (_viewMode)
+		// 「關閉」會一路呼叫到插件的初始化，那裡擲例外時也要把這個視窗 End 掉。
+		try
 		{
-			case ViewMode.Confirm:
-				RenderConfirm();
-				break;
-			case ViewMode.Installing:
-				RenderInstalling();
-				break;
-			case ViewMode.Complete:
-				RenderComplete();
-				break;
-			case ViewMode.Failed:
-				RenderFailed();
-				break;
+			switch (_viewMode)
+			{
+				case ViewMode.Confirm:
+					RenderConfirm();
+					break;
+				case ViewMode.Installing:
+					RenderInstalling();
+					break;
+				case ViewMode.Complete:
+					RenderComplete();
+					break;
+				case ViewMode.Failed:
+					RenderFailed();
+					break;
+			}
 		}
-
-		ImGui.End();
+		finally
+		{
+			ImGui.End();
+		}
 	}
 
 	private void RenderConfirm()
@@ -251,32 +273,32 @@ public class DependencyManager : IDisposable
 		if (_missingDependencies == null) { return; }
 
 		ImGui.Separator();
-		if (ImGui.Button("Install missing dependencies")) { InstallDependencies(); }
+		if (ImGui.Button("Install missing dependencies".Loc() + "###Install missing dependencies")) { InstallDependencies(); }
 	}
 
 	private void RenderInstalling()
 	{
-		ImGui.Text("Installing dependencies: ");
+		ImGui.Text("Installing dependencies: ".Loc());
 		ImGui.SameLine();
 		RenderDownloadProgress();
 	}
 
 	private void RenderComplete()
 	{
-		ImGui.Text("Installing dependencies: ");
+		ImGui.Text("Installing dependencies: ".Loc());
 		ImGui.SameLine();
 		RenderDownloadProgress();
 		ImGui.SameLine();
-		if (ImGui.Button("Close", new Vector2(100, 0))) { CheckDependencies(); }
+		if (ImGui.Button("Close".Loc() + "###Close", new Vector2(100, 0))) { CheckDependencies(); }
 	}
 
 	private void RenderFailed()
 	{
-		ImGui.Text("Installing dependencies: ");
+		ImGui.Text("Installing dependencies: ".Loc());
 		ImGui.SameLine();
 		RenderDownloadProgress();
 		ImGui.SameLine();
-		if (ImGui.Button("Retry", new Vector2(100, 0))) { CheckDependencies(); }
+		if (ImGui.Button("Retry".Loc() + "###Retry", new Vector2(100, 0))) { CheckDependencies(); }
 	}
 
 	private void RenderDownloadProgress()
@@ -288,19 +310,19 @@ public class DependencyManager : IDisposable
 			if (progress.Value == _depExtracting)
 			{
 				ImGui.PushStyleColor(ImGuiCol.PlotHistogram, _colorProgress);
-				ImGui.ProgressBar(1, progressSize, "Extracting");
+				ImGui.ProgressBar(1, progressSize, "Extracting".Loc());
 				ImGui.PopStyleColor();
 			}
 			else if (progress.Value == _depComplete)
 			{
 				ImGui.PushStyleColor(ImGuiCol.PlotHistogram, _colorDone);
-				ImGui.ProgressBar(1, progressSize, "Complete");
+				ImGui.ProgressBar(1, progressSize, "Complete".Loc());
 				ImGui.PopStyleColor();
 			}
 			else if (progress.Value == _depFailed)
 			{
 				ImGui.PushStyleColor(ImGuiCol.PlotHistogram, _colorError);
-				ImGui.ProgressBar(1, progressSize, "Error");
+				ImGui.ProgressBar(1, progressSize, "Error".Loc());
 				ImGui.PopStyleColor();
 			}
 			else

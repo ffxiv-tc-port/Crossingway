@@ -17,7 +17,8 @@
 		<RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
 		<RuntimeIdentifier>win-x64</RuntimeIdentifier>
 		<SelfContained>false</SelfContained>
-		<NoWin32Manifest>true</NoWin32Manifest>
+		<!-- 由 SDK 把 manifest 編進組件，再隨 apphost 資源複製進 exe；不在建置時執行 repo 內的預編執行檔改寫 exe。 -->
+		<ApplicationManifest>winres\app.manifest</ApplicationManifest>
 		<RuntimeFrameworkVersion>9.0.0</RuntimeFrameworkVersion>
 	</PropertyGroup>
 
@@ -50,9 +51,4 @@
 		<PackageReference Include="SharedMemory" Version="2.3.2" />
 	</ItemGroup>
 
-	<Target Name="WinRes" AfterTargets="PostBuildEvent">
-		<Exec Command="winres\go-winres.exe patch --in winres\Crossingway.json $(OutputPath)\Crossingway.Renderer.exe" Condition=" '$(OS)' == 'Windows_NT' " />
-		<Exec Command="chmod +x winres/go-winres.elf" Condition=" $([MSBuild]::IsOSPlatform('Linux')) " />
-		<Exec Command="winres/go-winres.elf patch --in winres/Crossingway.json $(OutputPath)/Crossingway.Renderer.exe" Condition=" $([MSBuild]::IsOSPlatform('Linux')) " />
-	</Target>
 </Project>

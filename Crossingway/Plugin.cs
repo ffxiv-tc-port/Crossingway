@@ -4,7 +4,7 @@ using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
-using ImGuiNET;
+using Dalamud.Bindings.ImGui;
 using System.Diagnostics;
 using System.Numerics;
 using System.Reflection;
@@ -14,6 +14,8 @@ namespace Crossingway;
 public class Plugin : IDalamudPlugin
 {
 	private const string _command = "/cw";
+	// 同時存在的網頁彈出視窗上限；超過的 window.open 直接丟掉。
+	private const int MaxPopups = 4;
 
 	private readonly DependencyManager _dependencyManager;
 	private readonly Dictionary<Guid, Overlay> _overlays = new();
@@ -24,6 +26,7 @@ public class Plugin : IDalamudPlugin
 	private ActHandler _actHandler;
 	private Settings? _settings;
 	private Services _services;
+	private volatile bool _disposed;
 
 	public Plugin(IDalamudPluginInterface pluginInterface)
 	{
@@ -35,6 +38,8 @@ public class Plugin : IDalamudPlugin
 		{
 			throw new Exception("Could not determine plugin directory");
 		}
+
+		Localization.Init(_pluginDir);
 
 		_pluginConfigDir = pluginInterface.GetPluginConfigDirectory();
 
@@ -54,6 +59,9 @@ public class Plugin : IDalamudPlugin
 
 	public void Dispose()
 	{
+		_disposed = true;
+		Services.PluginInterface.UiBuilder.Draw -= Render;
+
 		foreach (Overlay overlay in _overlays.Values) { overlay.Dispose(); }
 
 		_overlays.Clear();
@@ -64,7 +72,7 @@ public class Plugin : IDalamudPlugin
 
 		Services.CommandManager.RemoveHandler(_command);
 
-		WndProcHandler.Shutdown();
+		ShutdownWndProcHook();
 		DxHandler.Shutdown();
 
 		_dependencyManager.Dispose();
@@ -72,11 +80,32 @@ public class Plugin : IDalamudPlugin
 
 	private void DependenciesReady()
 	{
+		// 先讀設定：設定檔壞（反序列化擲例外）時還沒啟動任何行程或掛勾，載入失敗不留殘骸。
+		// 物件先建好、渲染行程啟動之後才指派給 _settings（原本的順序理由：避免疊加層拿到 null 的渲染行程）。
+		Settings settings = new();
+		try
+		{
+			StartRendering(settings);
+		}
+		catch
+		{
+			// 之後的步驟擲例外：收掉已啟動的渲染行程與訂閱再往外擲（建構子路徑＝載入失敗、不會有 Dispose）。
+			WndProcHandler.WndProcMessage -= OnWndProc;
+			_settings = null;
+			_renderProcess?.Dispose();
+			_renderProcess = null;
+			Services.CommandManager.RemoveHandler(_command);
+			DxHandler.Shutdown();
+			throw;
+		}
+	}
+
+	private void StartRendering(Settings settings)
+	{
 		// Spin up DX handling from the plugin interface
 		DxHandler.Initialise(Services.PluginInterface);
 
 		// Spin up WndProc hook
-		WndProcHandler.Initialise(DxHandler.WindowHandle);
 		WndProcHandler.WndProcMessage += OnWndProc;
 
 		// Boot the render process. This has to be done before initialising settings to prevent a
@@ -90,8 +119,13 @@ public class Plugin : IDalamudPlugin
 				Services.PluginLog.Information("D3D11 shared textures not supported; using shared memory IPC.");
 			}
 
-			Services.Framework.RunOnFrameworkThread(() =>
+			// RPC callbacks arrive on the render process IPC thread; while unloading the
+			// dispatch below would run inline there instead of on the framework thread.
+			RunOnFramework("hydrate overlays", () =>
 			{
+				// 新行程不認得既有疊加層：還在等材質的那些重送 NewOverlay（崩潰當下送出的那一發可能被丟掉）。
+				foreach (Overlay overlay in _overlays.Values) { overlay.RequestResendIfPending(); }
+
 				if (_settings is not null)
 				{
 					_settings.HydrateOverlays();
@@ -100,7 +134,7 @@ public class Plugin : IDalamudPlugin
 		};
 		_renderProcess.Rpc.SetCursor += msg =>
 		{
-			Services.Framework.RunOnFrameworkThread(() =>
+			RunOnFramework("set cursor", () =>
 			{
 				Guid guid = new(msg.Guid.Span);
 				Overlay? overlay = _overlays.Values.FirstOrDefault(overlay => overlay.RenderGuid == guid);
@@ -109,7 +143,7 @@ public class Plugin : IDalamudPlugin
 		};
 		_renderProcess.Rpc.UpdateTexture += msg =>
 		{
-			Services.Framework.RunOnFrameworkThread(() =>
+			RunOnFramework("update texture", () =>
 			{
 				Guid guid = new(msg.Guid.Span);
 				if (_overlays.TryGetValue(guid, out Overlay? overlay))
@@ -131,8 +165,22 @@ public class Plugin : IDalamudPlugin
 		};
 		_renderProcess.Rpc.OpenPopup += msg =>
 		{
-			Services.Framework.RunOnFrameworkThread(() =>
+			RunOnFramework("open popup", () =>
 			{
+				// 只開 http／https，同時存在的彈出視窗有上限（渲染端另外只放行使用者點擊開的）。
+				if (!Uri.TryCreate(msg.Url, UriKind.Absolute, out Uri? popupUri)
+				    || (popupUri.Scheme != Uri.UriSchemeHttp && popupUri.Scheme != Uri.UriSchemeHttps))
+				{
+					Services.PluginLog.Information("Popup ignored: only http/https addresses can open a window.");
+					return;
+				}
+
+				if (_overlays.Values.Count(o => o.IsPopup) >= MaxPopups)
+				{
+					Services.PluginLog.Information($"Popup ignored: {MaxPopups} popup windows are already open.");
+					return;
+				}
+
 				Guid parentGuid = new(msg.ParentGuid.Span);
 				// Find parent overlay to inherit cache name (so localStorage/cookies are shared)
 				Overlay? parent = _overlays.Values.FirstOrDefault(o => o.RenderGuid == parentGuid);
@@ -154,7 +202,7 @@ public class Plugin : IDalamudPlugin
 
 				popupOverlay.PopupClosed += (_, _) =>
 				{
-					Services.Framework.RunOnFrameworkThread(() =>
+					RunOnFramework("close popup", () =>
 					{
 						if (_overlays.Remove(popupConfig.Guid, out var removed))
 							removed.Dispose();
@@ -167,7 +215,7 @@ public class Plugin : IDalamudPlugin
 		_renderProcess.Start();
 
 		// Prep settings
-		_settings = new Settings();
+		_settings = settings;
 		if (_settings is not null)
 		{
 			_settings.OverlayAdded += OnOverlayAdded;
@@ -182,15 +230,65 @@ public class Plugin : IDalamudPlugin
 
 		// Hook up the main BW command
 		Services.CommandManager.AddHandler(_command,
-			new CommandInfo(HandleCommand) {HelpMessage = "Control Crossingway from the chat line! Type '/cw config' or open the settings for more info.", ShowInHelp = true});
+			new CommandInfo(HandleCommand) {HelpMessage = "Control Crossingway from the chat line! Type '/cw config' or open the settings for more info.".Loc(), ShowInHelp = true});
+
+		// Last, so a throw above (which can fail the plugin load without Dispose) never leaves a subclass behind.
+		InstallWndProcHook(DxHandler.WindowHandle);
+	}
+
+	/// <summary>排到框架執行緒執行；插件正在卸載或已釋放時整段丟掉，<paramref name="action"/> 內不必再判。</summary>
+	private void RunOnFramework(string scope, Action action)
+	{
+		if (FrameworkUnloadGuard.ShouldSkip(scope))
+			return;
+
+		Services.Framework.RunOnFrameworkThread(() =>
+		{
+			if (!_disposed)
+				action();
+		});
+	}
+
+	private void InstallWndProcHook(IntPtr hWnd)
+	{
+		// Subclassing only works from the window's thread; the constructor runs on a pool thread.
+		RunOnFramework("install window message hook", () =>
+		{
+			WndProcHandler.Result result;
+			try { result = WndProcHandler.Install(hWnd); }
+			catch (Exception e)
+			{
+				Services.PluginLog.Information($"Window message hook not installed: {e.GetType().Name}: {e.Message}");
+				return;
+			}
+
+			Services.PluginLog.Information($"Window message hook install: {result} (thread {Environment.CurrentManagedThreadId}).");
+
+			if (_disposed)
+				ShutdownWndProcHook();
+		});
+	}
+
+	private static void ShutdownWndProcHook()
+	{
+		WndProcHandler.Result result = WndProcHandler.Shutdown();
+		if (result is not (WndProcHandler.Result.Ok or WndProcHandler.Result.NotInstalled))
+			Services.PluginLog.Information($"Window message hook removal: {result}; callback kept alive until the game exits.");
 	}
 
 	private (bool, long) OnWndProc(WindowsMessage msg, ulong wParam, long lParam)
 	{
 		// Notify all the overlays of the wndproc, respond with the first capturing response (if any)
 		// TODO: Yeah this ain't great but realistically only one will capture at any one time for now.
-		IEnumerable<(bool, long)> responses = _overlays.Select(pair => pair.Value.WndProcMessage(msg, wParam, lParam));
-		return responses.FirstOrDefault(pair => pair.Item1);
+		// Plain foreach over the struct enumerator: same order, same short-circuit and same
+		// version check as the former Select/FirstOrDefault, without per-message allocations.
+		foreach (KeyValuePair<Guid, Overlay> pair in _overlays)
+		{
+			(bool, long) response = pair.Value.WndProcMessage(msg, wParam, lParam);
+			if (response.Item1) { return response; }
+		}
+
+		return default;
 	}
 
 	private void OnActAvailabilityChanged(object? sender, bool e)
@@ -205,8 +303,12 @@ public class Plugin : IDalamudPlugin
 			return;
 		}
 
+		// 已經有了就不再建（重新就緒、ACT 勾選框都會對既有的疊加層再發一次）：先 new 再 TryAdd 會留下掛著事件的孤兒。
+		if (_overlays.ContainsKey(overlayConfig.Guid))
+			return;
+
 		Overlay overlay = new(_renderProcess, overlayConfig, _pluginDir);
-		_overlays.TryAdd(overlayConfig.Guid, overlay);
+		_overlays.Add(overlayConfig.Guid, overlay);
 	}
 
 	private void OnOverlayNavigated(object? sender, InlayConfiguration config)
@@ -243,23 +345,31 @@ public class Plugin : IDalamudPlugin
 
 	private void OnUserCssChanged(object? sender, InlayConfiguration config)
 	{
-		Overlay overlay = _overlays[config.Guid];
-		overlay.InjectUserCss(config.CustomCss);
+		// 停用中（或 ACT 沒在跑）的疊加層不在清單裡：設定值已存，建立時會帶入。
+		if (_overlays.TryGetValue(config.Guid, out var overlay))
+			overlay.InjectUserCss(config.CustomCss);
 	}
 
 	private void Render()
 	{
+		if (_disposed)
+			return;
+
 		_dependencyManager.Render();
 		_settings?.Render();
 
 		ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(0, 0));
+		try
+		{
+			_renderProcess?.EnsureRenderProcessIsAlive();
+			_actHandler.Check();
 
-		_renderProcess?.EnsureRenderProcessIsAlive();
-		_actHandler.Check();
-
-		foreach (Overlay overlay in _overlays.Values) { overlay.Render(); }
-
-		ImGui.PopStyleVar();
+			foreach (Overlay overlay in _overlays.Values) { overlay.Render(); }
+		}
+		finally
+		{
+			ImGui.PopStyleVar();
+		}
 	}
 
 	private void HandleCommand(string command, string rawArgs)
@@ -271,7 +381,7 @@ public class Plugin : IDalamudPlugin
 		if (args.Length == 0)
 		{
 			Services.Chat.PrintError(
-				"No subcommand specified. Valid subcommands are: config,overlay.");
+				"No subcommand specified. Valid subcommands are: config,overlay.".Loc());
 			return;
 		}
 
@@ -290,7 +400,7 @@ public class Plugin : IDalamudPlugin
 				break;
 			default:
 				Services.Chat.PrintError(
-					$"Unknown subcommand '{args[0]}'. Valid subcommands are: config,overlay,inlay.");
+					"Unknown subcommand '??'. Valid subcommands are: config,overlay,inlay.".Loc(args[0]));
 				break;
 		}
 	}

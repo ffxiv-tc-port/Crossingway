@@ -70,8 +70,9 @@ internal static class Program
 			_isShuttingDown = true;
 		}
 
-		DxHandler.Shutdown();
+		// CEF 關閉時會釋放各疊加層的貼圖，D3D 裝置必須最後才放掉。
 		CefHandler.Shutdown();
+		DxHandler.Shutdown();
 	}
 
 	// TODO: move RPC stuff away

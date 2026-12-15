@@ -1,5 +1,5 @@
 using Crossingway.Common;
-using ImGuiNET;
+using Dalamud.Bindings.ImGui;
 using System.Numerics;
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
@@ -123,8 +123,14 @@ internal unsafe class SharedTextureHandler : IDisposable
 		_textureId = (nint)_view;
 	}
 
+	private bool _disposed;
+
+	/// <summary>只生效一次：重複呼叫不會對同一份 D3D 資源再 Release。</summary>
 	public void Dispose()
 	{
+		if (_disposed) { return; }
+		_disposed = true;
+
 		_view->Release();
 		_texture->Release();
 		_sharedBuffer?.Dispose();
@@ -132,6 +138,8 @@ internal unsafe class SharedTextureHandler : IDisposable
 
 	public void Render()
 	{
+		if (_disposed) { return; }
+
 		if (_isSharedMemMode && _sharedBuffer != null)
 		{
 			// Read pixels from shared memory and upload to local texture
@@ -148,6 +156,6 @@ internal unsafe class SharedTextureHandler : IDisposable
 			ctx->Release();
 		}
 
-		ImGui.Image(_textureId, _size);
+		ImGui.Image(new ImTextureID(_textureId), _size);
 	}
 }

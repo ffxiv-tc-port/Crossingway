@@ -2,7 +2,7 @@ using Crossingway.Common.Ipc;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility;
-using ImGuiNET;
+using Dalamud.Bindings.ImGui;
 using System.Numerics;
 
 namespace Crossingway;
@@ -18,6 +18,14 @@ internal class Overlay : IDisposable
 	private bool _mouseInWindow;
 
 	private bool _resizing;
+	private long _resizeSentAt;
+	// 送出 NewOverlay／ResizeOverlay 後這麼久沒收到材質，就當請求遺失，重建這個疊加層。
+	private const long ResizeTimeoutMs = 3000;
+	private const int MaxResizeTimeouts = 3;
+	private int _resizeTimeouts;
+	// 渲染行程重啟（崩潰、重新就緒）時由別的執行緒立起；繪製執行緒下一幀才歸零大小狀態並重送。
+	private volatile bool _resetPending;
+	private readonly EventHandler _onCrashed;
 	private Vector2 _size;
 	private bool _hasRenderError = false;
 	private SharedTextureHandler? _textureHandler;
@@ -31,16 +39,13 @@ internal class Overlay : IDisposable
 
 	public event EventHandler? PopupClosed;
 	public string ConfigName => _overlayConfig.Name;
+	public bool IsPopup => _isPopup;
 
 	public Overlay(RenderProcess renderProcess, InlayConfiguration overlayConfig, string pluginDir, bool isPopup = false, int popupWidth = 0, int popupHeight = 0)
 	{
 		_renderProcess = renderProcess;
-		// TODO: handle that the correct way
-		_renderProcess.Crashed += (_, _) =>
-		{
-			_size = Vector2.Zero;
-			_hasRenderError = true;
-		};
+		_onCrashed = (_, _) => _resetPending = true;
+		_renderProcess.Crashed += _onCrashed;
 
 		_overlayConfig = overlayConfig;
 		_texErrorIcon = Services.TextureProvider.GetFromFile(Path.Combine(pluginDir, "dead.png"));
@@ -55,8 +60,17 @@ internal class Overlay : IDisposable
 
 	public void Dispose()
 	{
+		_renderProcess.Crashed -= _onCrashed;
 		_textureHandler?.Dispose();
+		_textureHandler = null;
 		_ = _renderProcess.Rpc?.RemoveOverlay(RenderGuid);
+	}
+
+	/// <summary>渲染行程剛就緒：還沒拿到材質的疊加層下一幀重送 NewOverlay。任何執行緒都可呼叫。</summary>
+	public void RequestResendIfPending()
+	{
+		if (_resizing || _hasRenderError)
+			_resetPending = true;
 	}
 
 	public void Navigate(string newUrl)
@@ -124,18 +138,30 @@ internal class Overlay : IDisposable
 
 	public void Render()
 	{
+		if (_resetPending)
+		{
+			_resetPending = false;
+			_size = Vector2.Zero;
+			_resizing = false;
+			_resizeTimeouts = 0;
+			_hasRenderError = true;
+		}
+
 		if (_overlayConfig.Hidden || _overlayConfig.Disabled || HiddenByCombatFlags() ||
 		    (_overlayConfig.HideInPvP && Services.ClientState.IsPvP))
 		{
 			_mouseInWindow = false;
+			// 看不見的疊加層不能繼續攔鍵盤（焦點只在畫的時候才會被點掉）。
+			_windowFocused = false;
 			return;
 		}
 
 		if (_isPopup)
 		{
 			// Set initial size only on the first frame (before _size is known)
+			// 網頁給的尺寸夾到遊戲畫面大小以內（太大的材質渲染端建不起來）。
 			if (_size == Vector2.Zero)
-				ImGui.SetNextWindowSize(_popupInitialSize, ImGuiCond.Always);
+				ImGui.SetNextWindowSize(Vector2.Min(_popupInitialSize, ImGui.GetMainViewport().Size), ImGuiCond.Always);
 
 			bool open = true;
 			ImGui.Begin($"{_overlayConfig.Name}###{_overlayConfig.Guid}", ref open,
@@ -173,6 +199,19 @@ internal class Overlay : IDisposable
 			}
 		}
 
+		// Begin 之後一律 End：中途擲例外也不能把視窗留在 ImGui 堆疊上（直接掛 UiBuilder.Draw，沒人回收）。
+		try
+		{
+			RenderContents();
+		}
+		finally
+		{
+			ImGui.End();
+		}
+	}
+
+	private void RenderContents()
+	{
 		HandleWindowSize();
 
 		// TODO: Crossingway.Renderer can take some time to spin up properly, should add a loading state.
@@ -181,8 +220,14 @@ internal class Overlay : IDisposable
 			HandleMouseEvent();
 
 			ImGui.PushStyleVar(ImGuiStyleVar.Alpha, _overlayConfig.Opacity / 100f);
-			_textureHandler.Render();
-			ImGui.PopStyleVar();
+			try
+			{
+				_textureHandler.Render();
+			}
+			finally
+			{
+				ImGui.PopStyleVar();
+			}
 		}
 		else
 		{
@@ -192,7 +237,7 @@ internal class Overlay : IDisposable
 				float size = float.Min(_size.X - lineHeight * 3, _size.Y - lineHeight * 3);
 				ImGui.NewLine();
 				ImGuiHelpers.CenterCursorFor(size);
-				ImGui.Image(_texErrorIcon.GetWrapOrEmpty().ImGuiHandle, new Vector2(size, size));
+				ImGui.Image(_texErrorIcon.GetWrapOrEmpty().Handle, new Vector2(size, size));
 
 				ImGui.PushStyleColor(ImGuiCol.Text, 0xFF0000FF);
 				if (_textureRenderException is not null)
@@ -208,8 +253,6 @@ internal class Overlay : IDisposable
 				ImGui.PopStyleColor();
 			}
 		}
-
-		ImGui.End();
 	}
 
 	private ImGuiWindowFlags GetWindowFlags()
@@ -247,34 +290,29 @@ internal class Overlay : IDisposable
 		return flags;
 	}
 
-	public void SetTexture(IntPtr handle)
-	{
-		_resizing = false;
-		_hasRenderError = false;
-
-		SharedTextureHandler? oldTextureHandler = _textureHandler;
-		try
-		{
-			_textureHandler = new SharedTextureHandler(handle);
-		}
-		catch (Exception e) { _textureRenderException = e; }
-
-		if (oldTextureHandler != null) { oldTextureHandler.Dispose(); }
-	}
+	public void SetTexture(IntPtr handle) => ReplaceTexture(() => new SharedTextureHandler(handle));
 
 	public void SetSharedMemoryTexture(string sharedMemName, int width, int height)
+		=> ReplaceTexture(() => new SharedTextureHandler(sharedMemName, width, height));
+
+	/// <summary>先建新的，再換欄位、釋放舊的；建失敗就清成 null 並顯示錯誤，絕不留著已釋放的舊材質。</summary>
+	private void ReplaceTexture(Func<SharedTextureHandler> create)
 	{
 		_resizing = false;
-		_hasRenderError = false;
 
-		SharedTextureHandler? oldTextureHandler = _textureHandler;
+		SharedTextureHandler? created = null;
 		try
 		{
-			_textureHandler = new SharedTextureHandler(sharedMemName, width, height);
+			created = create();
+			_textureRenderException = null;
 		}
 		catch (Exception e) { _textureRenderException = e; }
 
-		if (oldTextureHandler != null) { oldTextureHandler.Dispose(); }
+		SharedTextureHandler? oldTextureHandler = _textureHandler;
+		_textureHandler = created;
+		_hasRenderError = created == null;
+		_resizeTimeouts = 0;
+		oldTextureHandler?.Dispose();
 	}
 
 	private void HandleMouseEvent()
@@ -354,6 +392,16 @@ internal class Overlay : IDisposable
 	private void HandleWindowSize()
 	{
 		Vector2 currentSize = ImGui.GetWindowContentRegionMax() - ImGui.GetWindowContentRegionMin();
+		if (_resizing && _resizeTimeouts < MaxResizeTimeouts && Environment.TickCount64 - _resizeSentAt > ResizeTimeoutMs
+		    && _renderProcess.Rpc is not null)
+		{
+			// 渲染行程沒回材質（請求遺失、行程中途重啟、它那邊建材質失敗）：重建這個疊加層，連續幾次都沒回就放棄（留錯誤圖）。
+			_resizeTimeouts++;
+			Services.PluginLog.Information($"Overlay {_overlayConfig.Name}: no texture {ResizeTimeoutMs} ms after a size request; recreating it ({_resizeTimeouts}/{MaxResizeTimeouts}).");
+			_resizing = false;
+			_size = Vector2.Zero;
+		}
+
 		if (currentSize == _size || _resizing) { return; }
 
 		if (_size == Vector2.Zero)
@@ -377,12 +425,13 @@ internal class Overlay : IDisposable
 		}
 
 		_resizing = true;
+		_resizeSentAt = Environment.TickCount64;
 		_size = currentSize;
 	}
 
 	#region serde
 
-	private MouseButton EncodeMouseButtons(RangeAccessor<bool> buttons)
+	private MouseButton EncodeMouseButtons(Span<bool> buttons)
 	{
 		MouseButton result = MouseButton.None;
 		if (buttons[0]) { result |= MouseButton.Primary; }
@@ -414,22 +463,22 @@ internal class Overlay : IDisposable
 			case Cursor.NResize:
 			case Cursor.SResize:
 			case Cursor.NsResize:
-				return ImGuiMouseCursor.ResizeNS;
+				return ImGuiMouseCursor.ResizeNs;
 
 			case Cursor.EResize:
 			case Cursor.WResize:
 			case Cursor.EwResize:
-				return ImGuiMouseCursor.ResizeEW;
+				return ImGuiMouseCursor.ResizeEw;
 
 			case Cursor.NeResize:
 			case Cursor.SwResize:
 			case Cursor.NeswResize:
-				return ImGuiMouseCursor.ResizeNESW;
+				return ImGuiMouseCursor.ResizeNesw;
 
 			case Cursor.NwResize:
 			case Cursor.SeResize:
 			case Cursor.NwseResize:
-				return ImGuiMouseCursor.ResizeNWSE;
+				return ImGuiMouseCursor.ResizeNwse;
 		}
 
 		return ImGuiMouseCursor.Arrow;
@@ -442,18 +491,18 @@ internal class Overlay : IDisposable
 			return false;
 		}
 
-		if (Services.ClientState.LocalPlayer == null)
+		if (Services.ObjectTable.LocalPlayer == null)
 		{
 			return true;
 		}
 
-		if (Services.ClientState.LocalPlayer.StatusFlags.HasFlag(StatusFlags.InCombat))
+		if (Services.ObjectTable.LocalPlayer.StatusFlags.HasFlag(StatusFlags.InCombat))
 		{
 			_timeLastInCombat = DateTimeOffset.Now.ToUnixTimeMilliseconds();
 			return false;
 		}
 
-		if (!Services.ClientState.LocalPlayer.StatusFlags.HasFlag(StatusFlags.InCombat) && _overlayConfig.HideDelay > 0)
+		if (!Services.ObjectTable.LocalPlayer.StatusFlags.HasFlag(StatusFlags.InCombat) && _overlayConfig.HideDelay > 0)
 		{
 			return DateTimeOffset.Now.ToUnixTimeMilliseconds() >= _timeLastInCombat + (_overlayConfig.HideDelay * 1000);
 		}

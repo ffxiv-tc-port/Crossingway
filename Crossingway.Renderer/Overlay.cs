@@ -97,18 +97,13 @@ internal class Overlay : IDisposable
 
 		_customCss = css; // to reapply correctly on load
 
-		// escape rules
-		// ` -> \` to prevent end of string
-		// ${ -> \${ to prevent variable injection
-		// Using a template string (``) instead of a quoted string ('') to not have to deal with javascript
-		// newline weirdness (plus it behaves a bit like a verbatim string)
-		css = css.Replace("`", @"\'");
-		css = css.Replace("${", @"\${");
+		// CSS 以 JSON 字串常值帶進腳本：任何字元（反引號、${、CSS 的反斜線跳脫）都原樣成為 textContent，不會被當成 JS 求值或改寫。
+		string cssLiteral = System.Text.Json.JsonSerializer.Serialize(css);
 
 		// (()=>{...})() self executable function to prevent scope issues
 		_browser.GetMainFrame().ExecuteJavaScriptAsync(
 			"(()=>{const style = document.getElementById('user-css') ?? document.createElement('style');"
-			+ "style.id = 'user-css'; style.textContent =`" + css + " `;document.head.append(style);})()");
+			+ "style.id = 'user-css'; style.textContent = " + cssLiteral + ";document.head.append(style);})()");
 	}
 
 	public void Navigate(string newUrl)
@@ -227,7 +222,17 @@ internal class Overlay : IDisposable
 			IBrowserSettings browserSettings, ref bool noJavascriptAccess, out IWebBrowser newBrowser)
 		{
 			newBrowser = null!;
-			if (!string.IsNullOrEmpty(targetUrl))
+			// 只放行使用者點擊開的 http／https 視窗；網頁自己（計時器、載入時）開的一律不開。
+			if (!userGesture)
+			{
+				Console.WriteLine("Popup ignored: not opened by a user click.");
+			}
+			else if (!Uri.TryCreate(targetUrl, UriKind.Absolute, out Uri? uri)
+			         || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+			{
+				Console.WriteLine("Popup ignored: only http/https addresses can open a window.");
+			}
+			else
 			{
 				overlay.OpenPopup?.Invoke(targetUrl, popupFeatures.Width ?? 0, popupFeatures.Height ?? 0);
 			}
